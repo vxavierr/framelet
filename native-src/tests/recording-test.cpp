@@ -181,6 +181,7 @@ while True:
    auto binds=[](const char *json){return QJsonDocument::fromJson(json).array();};
    QCOMPARE(Shortcuts::omaframeKey(binds(R"([{"key":"Print","modmask":8,"dispatcher":"exec","arg":"omaframe --record"}])"),Action::Record),QString("Alt+Print"));
    QCOMPARE(Shortcuts::omaframeKey(binds(R"([{"key":"PRINT","modmask":8,"description":"Record with Omaframe","dispatcher":"__lua","arg":"152"}])"),Action::Record),QString("Alt+Print"));
+   QCOMPARE(Shortcuts::omaframeKey(binds(R"json([{"key":"PRINT","modmask":8,"description":"Record with Omaframe","dispatcher":"HL.Dispatcher(exec_cmd)","arg":"224"}])json"),Action::Record),QString("Alt+Print"));
    QCOMPARE(Shortcuts::omaframeKey(binds(R"([{"key":"r","modmask":65,"dispatcher":"exec","arg":"/usr/bin/omaframe --record"}])"),Action::Record),QString("Super+Shift+R"));
    QCOMPARE(Shortcuts::omaframeKey(binds(R"([{"key":"Print","modmask":0,"dispatcher":"exec","arg":"omaframe --capture"}])"),Action::Screenshot),QString("Print"));
    QCOMPARE(Shortcuts::omaframeKey(binds(R"([{"key":"Print","modmask":0,"dispatcher":"exec","arg":"omaframe"}])"),Action::Screenshot),QString("Print"));

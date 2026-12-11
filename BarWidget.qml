@@ -2,6 +2,7 @@ import QtQuick
 import Quickshell
 import Quickshell.Io
 import qs.Commons
+import qs.Commons as OmarchyCommons
 import qs.Ui
 
 BarWidget {
@@ -73,8 +74,8 @@ BarWidget {
                 Rectangle {
                     required property var modelData
                     width: body.width; height: Style.space(38); radius: Style.cornerRadius
-                    color: hover.hovered ? Color.accent : "transparent"
-                    Text { anchors.left:parent.left; anchors.leftMargin:Style.space(10); anchors.verticalCenter:parent.verticalCenter; text:parent.modelData.name; color:Color.popups.text; font.family:Style.font.family; font.pixelSize:Style.font.body }
+                    color: hover.hovered ? OmarchyCommons.Color.accent : "transparent"
+                    Text { anchors.left:parent.left; anchors.leftMargin:Style.space(10); anchors.verticalCenter:parent.verticalCenter; text:parent.modelData.name; color:OmarchyCommons.Color.popups.text; font.family:Style.font.family; font.pixelSize:Style.font.body }
                     HoverHandler {id:hover}
                     TapHandler {onTapped:root.take(parent.modelData.mode)}
                 }

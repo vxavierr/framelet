@@ -118,7 +118,7 @@ bool Shortcuts::runsOmaframe(const QJsonObject &bind, Action action) {
   const QString dispatcher = bind.value("dispatcher").toString();
   // Omarchy's o.bind/o.rebind use Hyprland's Lua dispatcher. hyprctl shows an
   // opaque callback ID for those, but keeps the binding's description.
-  if (dispatcher == "__lua")
+  if (dispatcher == "__lua" || dispatcher == "HL.Dispatcher(exec_cmd)")
     return bind.value("description")
                .toString()
                .compare(description(action), Qt::CaseInsensitive) == 0;
