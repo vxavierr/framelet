@@ -1,3 +1,4 @@
 .build/
 native/
 .build.lock
+native-src/fast-core/target/

@@ -41,19 +41,27 @@ ApplicationWindow {
     ]
     function deliver(save) {
         if (!studio.hasImage || studio.busy || pending) return;
-        if (canvas.typing) canvas.commitText();
-        // Committing text schedules a preview; deliver after that render finishes.
+        const committing = canvas.typing;
+        if (committing) canvas.commitText();
+        if (!committing && root.ready) {
+            studio.deliverInline(save);
+            return;
+        }
+        // Committing text schedules a preview; deliver as soon as that render finishes.
         pendingSave = save; pending = true;
         delivery.start();
     }
     property bool pending: false
     property bool pendingSave: false
-    Timer {
-        id: delivery; interval: 40; repeat: true
-        onTriggered: if (root.pending && root.ready) {
-            stop(); root.pending = false;
+    function flushPendingDelivery() {
+        if (root.pending && root.ready) {
+            delivery.stop(); root.pending = false;
             studio.deliverInline(root.pendingSave);
         }
+    }
+    Timer {
+        id: delivery; interval: 40; repeat: true
+        onTriggered: root.flushPendingDelivery()
     }
     property bool previewReady: false
     onVisibleChanged: {
@@ -64,7 +72,10 @@ ApplicationWindow {
     }
     Connections {
         target: studio
-        function onChanged() { if (!studio.rendering && studio.hasImage) root.previewReady = true; }
+        function onChanged() {
+            if (!studio.rendering && studio.hasImage) root.previewReady = true;
+            if (root.pending) root.flushPendingDelivery();
+        }
         function onCodeCardRequested() { Qt.callLater(() => codePanel.open()); }
     }
     Shortcut { sequence: "Meta+C"; enabled: root.visible && !studio.busy; onActivated: root.deliver(false) }

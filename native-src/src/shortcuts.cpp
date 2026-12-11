@@ -1,4 +1,5 @@
 #include "shortcuts.hpp"
+#include "hypr-ipc.hpp"
 #include <QCoreApplication>
 #include <QDateTime>
 #include <QFile>
@@ -47,14 +48,7 @@ bool isDefaultKey(const QJsonObject &bind, Shortcuts::Action action) {
          bind.value("submap").toString().isEmpty();
 }
 QByteArray hyprctl(const QStringList &args, int timeout = 2500) {
-  QProcess p;
-  p.start("hyprctl", args);
-  if (!p.waitForFinished(timeout)) {
-    p.kill();
-    p.waitForFinished(100);
-    return {};
-  }
-  return p.exitCode() == 0 ? p.readAllStandardOutput() : QByteArray();
+  return HyprIpc::query(args, timeout);
 }
 QString luaString(QString value) {
   return "\"" + value.replace("\\", "\\\\").replace("\"", "\\\"") + "\"";

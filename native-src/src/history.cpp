@@ -79,6 +79,13 @@ bool safeFolder(const QString &path) {
       return false;
   return true;
 }
+History::Identity identifyRegularInCanonicalDir(const QString &path) {
+  struct stat s{};
+  if (::lstat(QFile::encodeName(path).constData(), &s) != 0 ||
+      !S_ISREG(s.st_mode))
+    return {};
+  return identity(s);
+}
 } // namespace
 History::Identity History::identify(const QString &path) {
   const QFileInfo file(path);
@@ -181,7 +188,7 @@ History::scan(const QStringList &folders, const QString &data,
       const auto path = file.absoluteFilePath();
       if (kind.isEmpty() || seen.contains(path))
         continue;
-      const auto id = identify(path);
+      const auto id = identifyRegularInCanonicalDir(path);
       if (!id.valid)
         continue;
       seen.insert(path);
@@ -201,6 +208,10 @@ History::scan(const QStringList &folders, const QString &data,
     exports.insert(result[i].path, i);
   for (const QString &kind : {"image", "video"}) {
     QDir dir(data + (kind == "image" ? "/drafts" : "/video-drafts"));
+    const QString dirAbs = dir.absolutePath();
+    const bool dirCanonical =
+        !dirAbs.isEmpty() &&
+        QFileInfo(dirAbs).canonicalFilePath() == QDir::cleanPath(dirAbs);
     for (const auto &file : dir.entryInfoList(
              {"*.json"}, QDir::Files | QDir::NoSymLinks, QDir::Time)) {
       if (*cancel)
@@ -212,7 +223,9 @@ History::scan(const QStringList &folders, const QString &data,
         continue;
       Entry e;
       e.path = e.draftPath = file.absoluteFilePath();
-      e.identity = e.draftIdentity = identify(e.path);
+      e.identity = e.draftIdentity =
+          dirCanonical ? identifyRegularInCanonicalDir(e.path)
+                       : identify(e.path);
       const auto doc = document(e.path, e.identity);
       if (doc.value("version").toInt() != 1)
         continue;
@@ -227,7 +240,9 @@ History::scan(const QStringList &folders, const QString &data,
       e.sourcePath = kind == "image"
                          ? dir.filePath(id + ".png")
                          : QUrl(doc.value("source").toString()).toLocalFile();
-      e.sourceIdentity = identify(e.sourcePath);
+      e.sourceIdentity = (kind == "image" && dirCanonical)
+                             ? identifyRegularInCanonicalDir(e.sourcePath)
+                             : identify(e.sourcePath);
       if (!e.sourceIdentity.valid)
         continue;
       if (kind == "video" && (double(e.sourceIdentity.size) !=

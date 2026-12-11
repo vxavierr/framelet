@@ -20,9 +20,23 @@ constexpr int kCalibrationJitterPercent = 5;
 bool imageIsUniform(const QImage &image) {
   if (image.isNull())
     return true;
-  const QRgb first = image.pixel(0, 0);
   const int stepX = std::max(1, image.width() / 64);
   const int stepY = std::max(1, image.height() / 64);
+  const auto fmt = image.format();
+  if (fmt == QImage::Format_RGBA8888 || fmt == QImage::Format_RGBA8888_Premultiplied ||
+      fmt == QImage::Format_RGBX8888 || fmt == QImage::Format_ARGB32 ||
+      fmt == QImage::Format_ARGB32_Premultiplied || fmt == QImage::Format_RGB32) {
+    const auto *row0 = reinterpret_cast<const std::uint32_t *>(image.constScanLine(0));
+    const std::uint32_t first = row0[0];
+    for (int y = 0; y < image.height(); y += stepY) {
+      const auto *row = reinterpret_cast<const std::uint32_t *>(image.constScanLine(y));
+      for (int x = 0; x < image.width(); x += stepX)
+        if (row[x] != first)
+          return false;
+    }
+    return true;
+  }
+  const QRgb first = image.pixel(0, 0);
   for (int y = 0; y < image.height(); y += stepY)
     for (int x = 0; x < image.width(); x += stepX)
       if (image.pixel(x, y) != first)

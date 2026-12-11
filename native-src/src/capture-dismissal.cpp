@@ -1,4 +1,5 @@
 #include "capture-dismissal.hpp"
+#include "hypr-ipc.hpp"
 #include <QCoreApplication>
 #include <QGuiApplication>
 #include <QJsonArray>
@@ -18,6 +19,15 @@ namespace {
 CaptureDismissal::Boundary::Stop
 process(QObject *owner, const QStringList &args,
         std::function<void(CaptureDismissal::Boundary::Reply)> done) {
+  QByteArray direct;
+  if (HyprIpc::tryDirect(args, direct, 500)) {
+    auto cancelled = std::make_shared<bool>(false);
+    QTimer::singleShot(0, owner, [done, direct, cancelled] {
+      if (!*cancelled)
+        done({true, direct});
+    });
+    return [cancelled] { *cancelled = true; };
+  }
   auto *p = new QProcess(owner);
   auto completed = std::make_shared<bool>(false);
   auto finish = [p, done, completed](bool success) {

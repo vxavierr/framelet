@@ -1,0 +1,16 @@
+[package]
+name = "fa_framelet"
+version = "0.1.0"
+edition = "2021"
+description = "AVX2 SIMD native accelerator for Framelet hot kernels (stitch, blur, shadow, PNG)."
+
+[lib]
+name = "fa_framelet"
+crate-type = ["cdylib"]
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"
