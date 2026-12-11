@@ -2,6 +2,7 @@
 // docs/OMASNAP-LICENSE.
 /** @fileoverview Pure scroll-capture stitcher (see stitch.hpp). */
 #include "stitch.hpp"
+#include "fast-bridge.hpp"
 
 #include <algorithm>
 #include <cstring>
@@ -73,7 +74,14 @@ GrayView downsampleToGray(const QImage &image, Axis axis) {
   view.width = dstW;
   view.height = dstH;
   view.sourceWidth = srcW;
-  view.pixels.assign(static_cast<std::size_t>(dstW) * dstH, 0);
+  view.pixels.resize(static_cast<std::size_t>(dstW) * dstH);
+  if (FastBridge::downsampleToGray(rgb.constBits(),
+                                   static_cast<int>(rgb.bytesPerLine()), srcW,
+                                   srcH, axis == Axis::Vertical,
+                                   kDownsampleCross, rgbaOrder,
+                                   view.pixels.data(), dstW, dstH)) {
+    return view;
+  }
   for (int gy = 0; gy < dstH; ++gy) {
     const int srcY = axis == Axis::Vertical
                          ? gy
@@ -170,28 +178,62 @@ MotionEstimate classifyMotionCropped(const GrayView &prev, const GrayView &cur,
     return {{MotionKind::Stationary, 0}, zeroError, kInf};
 
   const long maxShiftSigned = maxShift;
+  const std::size_t coarseCount = static_cast<std::size_t>(maxShift) * 2 + 1;
   std::vector<SearchSample> coarse;
-  coarse.reserve(static_cast<std::size_t>(maxShift) * 2 + 1);
-  for (long shift = -maxShiftSigned; shift <= maxShiftSigned; ++shift)
-    coarse.push_back({shift, scoreShift(prev, cur, axis, shift, maxShift,
-                                        coarseAxis, coarseCross)});
+  coarse.reserve(coarseCount);
+  if (axis == Axis::Vertical && FastBridge::active()) {
+    std::vector<std::int64_t> shifts(coarseCount);
+    for (std::size_t i = 0; i < coarseCount; ++i)
+      shifts[i] = -maxShiftSigned + static_cast<std::int64_t>(i);
+    std::vector<double> errors(coarseCount, kInf);
+    if (FastBridge::scoreShiftVerticalBatch(
+            prev.pixels.data(), cur.pixels.data(), prev.width, prev.height,
+            shifts.data(), coarseCount, maxShift, coarseAxis, coarseCross,
+            errors.data())) {
+      for (std::size_t i = 0; i < coarseCount; ++i)
+        coarse.push_back({static_cast<long>(shifts[i]), errors[i]});
+    }
+  }
+  if (coarse.empty()) {
+    for (long shift = -maxShiftSigned; shift <= maxShiftSigned; ++shift)
+      coarse.push_back({shift, scoreShift(prev, cur, axis, shift, maxShift,
+                                          coarseAxis, coarseCross)});
+  }
   std::stable_sort(coarse.begin(), coarse.end(),
                    [](const SearchSample &a, const SearchSample &b) {
                      return errorLess(a.error, b.error);
                    });
 
-  std::vector<SearchSample> fine;
+  std::vector<std::int64_t> fineShifts;
   const int peaksToRefine = std::min<int>(12, static_cast<int>(coarse.size()));
+  fineShifts.reserve(static_cast<std::size_t>(peaksToRefine) * 3);
   for (int i = 0; i < peaksToRefine; ++i) {
     const long start = std::max(coarse[i].shift - 1, -maxShiftSigned);
     const long end = std::min(coarse[i].shift + 1, maxShiftSigned);
     for (long candidate = start; candidate <= end; ++candidate) {
-      if (std::any_of(fine.begin(), fine.end(),
-                      [&](const SearchSample &s) { return s.shift == candidate; }))
+      if (std::find(fineShifts.begin(), fineShifts.end(), candidate) !=
+          fineShifts.end())
         continue;
-      fine.push_back({candidate, scoreShift(prev, cur, axis, candidate, maxShift,
-                                            fineAxis, fineCross)});
+      fineShifts.push_back(candidate);
     }
+  }
+  std::vector<SearchSample> fine;
+  fine.reserve(fineShifts.size());
+  if (axis == Axis::Vertical && !fineShifts.empty() && FastBridge::active()) {
+    std::vector<double> errors(fineShifts.size(), kInf);
+    if (FastBridge::scoreShiftVerticalBatch(
+            prev.pixels.data(), cur.pixels.data(), prev.width, prev.height,
+            fineShifts.data(), fineShifts.size(), maxShift, fineAxis, fineCross,
+            errors.data())) {
+      for (std::size_t i = 0; i < fineShifts.size(); ++i)
+        fine.push_back({static_cast<long>(fineShifts[i]), errors[i]});
+    }
+  }
+  if (fine.empty()) {
+    for (std::int64_t candidate : fineShifts)
+      fine.push_back({static_cast<long>(candidate),
+                      scoreShift(prev, cur, axis, static_cast<long>(candidate),
+                                 maxShift, fineAxis, fineCross)});
   }
   std::stable_sort(fine.begin(), fine.end(),
                    [](const SearchSample &a, const SearchSample &b) {
@@ -202,16 +244,35 @@ MotionEstimate classifyMotionCropped(const GrayView &prev, const GrayView &cur,
   const SearchSample best = fine.front();
 
   const long runnerNeighborhood = std::clamp(axisLen / 256, 6, 16);
-  double runnerError = kInf;
-  int taken = 0;
+  std::vector<std::int64_t> runnerShifts;
+  runnerShifts.reserve(8);
   for (const SearchSample &sample : coarse) {
     if (std::abs(sample.shift - best.shift) <= runnerNeighborhood)
       continue;
-    runnerError = std::min(runnerError,
-                           scoreShift(prev, cur, axis, sample.shift, maxShift,
-                                      fineAxis, fineCross));
-    if (++taken >= 8)
+    runnerShifts.push_back(sample.shift);
+    if (runnerShifts.size() >= 8)
       break;
+  }
+  double runnerError = kInf;
+  if (axis == Axis::Vertical && !runnerShifts.empty() && FastBridge::active()) {
+    std::vector<double> errors(runnerShifts.size(), kInf);
+    if (FastBridge::scoreShiftVerticalBatch(
+            prev.pixels.data(), cur.pixels.data(), prev.width, prev.height,
+            runnerShifts.data(), runnerShifts.size(), maxShift, fineAxis,
+            fineCross, errors.data())) {
+      for (double e : errors)
+        runnerError = std::min(runnerError, e);
+    } else {
+      for (std::int64_t s : runnerShifts)
+        runnerError = std::min(
+            runnerError, scoreShift(prev, cur, axis, static_cast<long>(s),
+                                    maxShift, fineAxis, fineCross));
+    }
+  } else {
+    for (std::int64_t s : runnerShifts)
+      runnerError = std::min(
+          runnerError, scoreShift(prev, cur, axis, static_cast<long>(s),
+                                  maxShift, fineAxis, fineCross));
   }
 
   double confidence;
@@ -281,6 +342,14 @@ double scoreShift(const GrayView &prev, const GrayView &cur, Axis axis,
   const int crossEnd = crossLen - margin;
   const int aStep = std::max(1, axisStep);
   const int cStep = std::max(1, crossStep);
+  if (axis == Axis::Vertical) {
+    double fastErr = kInf;
+    if (FastBridge::scoreShiftVertical(prev.pixels.data(), cur.pixels.data(),
+                                       prev.width, prev.height, shift, maxShift,
+                                       aStep, cStep, fastErr)) {
+      return fastErr;
+    }
+  }
   std::uint64_t total = 0;
   std::uint64_t count = 0;
   if (axis == Axis::Vertical) {
@@ -1013,11 +1082,27 @@ ForwardCandidateSet forwardCandidateSetCropped(const GrayView &prev,
 
   // Search only the physically possible direction; every forward shift that
   // preserves the global minimum overlap remains eligible.
+  const std::size_t coarseCount = static_cast<std::size_t>(maxShift - minShift) + 1;
   std::vector<SearchSample> coarse;
-  coarse.reserve(static_cast<std::size_t>(maxShift - minShift) + 1);
-  for (long shift = minShift; shift <= maxShift; ++shift)
-    coarse.push_back({shift, scoreShift(prev, cur, axis, shift, maxShift,
-                                        coarseAxis, coarseCross)});
+  coarse.reserve(coarseCount);
+  if (axis == Axis::Vertical && FastBridge::active()) {
+    std::vector<std::int64_t> shifts(coarseCount);
+    for (std::size_t i = 0; i < coarseCount; ++i)
+      shifts[i] = static_cast<std::int64_t>(minShift) + static_cast<std::int64_t>(i);
+    std::vector<double> errors(coarseCount, kInf);
+    if (FastBridge::scoreShiftVerticalBatch(
+            prev.pixels.data(), cur.pixels.data(), prev.width, prev.height,
+            shifts.data(), coarseCount, maxShift, coarseAxis, coarseCross,
+            errors.data())) {
+      for (std::size_t i = 0; i < coarseCount; ++i)
+        coarse.push_back({static_cast<long>(shifts[i]), errors[i]});
+    }
+  }
+  if (coarse.empty()) {
+    for (long shift = minShift; shift <= maxShift; ++shift)
+      coarse.push_back({shift, scoreShift(prev, cur, axis, shift, maxShift,
+                                          coarseAxis, coarseCross)});
+  }
   std::stable_sort(coarse.begin(), coarse.end(),
                    [](const SearchSample &a, const SearchSample &b) {
                      return errorLess(a.error, b.error);
@@ -1046,6 +1131,34 @@ ForwardCandidateSet forwardCandidateSetCropped(const GrayView &prev,
     peaks.push_back(sample);
   }
 
+  std::vector<std::int64_t> refineShifts;
+  refineShifts.reserve(peaks.size() * 3);
+  for (const SearchSample &peak : peaks) {
+    const long start = std::max<long>(peak.shift - 1, minShift);
+    const long end = std::min<long>(peak.shift + 1, maxShift);
+    for (long shift = start; shift <= end; ++shift) {
+      if (std::find(refineShifts.begin(), refineShifts.end(), shift) ==
+          refineShifts.end())
+        refineShifts.push_back(shift);
+    }
+  }
+  std::vector<double> refineErrors(refineShifts.size(), kInf);
+  bool batchRefined = false;
+  if (axis == Axis::Vertical && !refineShifts.empty() && FastBridge::active()) {
+    batchRefined = FastBridge::scoreShiftVerticalBatch(
+        prev.pixels.data(), cur.pixels.data(), prev.width, prev.height,
+        refineShifts.data(), refineShifts.size(), maxShift, fineAxis, fineCross,
+        refineErrors.data());
+  }
+  auto refinedErrorFor = [&](long shift) -> double {
+    if (batchRefined) {
+      for (std::size_t i = 0; i < refineShifts.size(); ++i)
+        if (refineShifts[i] == shift)
+          return refineErrors[i];
+    }
+    return scoreShift(prev, cur, axis, shift, maxShift, fineAxis, fineCross);
+  };
+
   std::vector<ForwardMatchCandidate> refined;
   refined.reserve(peaks.size());
   for (const SearchSample &peak : peaks) {
@@ -1053,8 +1166,7 @@ ForwardCandidateSet forwardCandidateSetCropped(const GrayView &prev,
     const long end = std::min<long>(peak.shift + 1, maxShift);
     SearchSample best{peak.shift, kInf};
     for (long shift = start; shift <= end; ++shift) {
-      const double error =
-          scoreShift(prev, cur, axis, shift, maxShift, fineAxis, fineCross);
+      const double error = refinedErrorFor(shift);
       if (error < best.error)
         best = {shift, error};
     }
@@ -1235,9 +1347,23 @@ constexpr int kMaxBlankFirstFrames = 8;          // MAX_CONSECUTIVE_BLANK_FRAMES
 bool imageIsUniform(const QImage &image) {
   if (image.isNull())
     return true;
-  const QRgb first = image.pixel(0, 0);
   const int stepX = std::max(1, image.width() / 64);
   const int stepY = std::max(1, image.height() / 64);
+  const auto fmt = image.format();
+  if (fmt == QImage::Format_RGBA8888 || fmt == QImage::Format_RGBA8888_Premultiplied ||
+      fmt == QImage::Format_RGBX8888 || fmt == QImage::Format_ARGB32 ||
+      fmt == QImage::Format_ARGB32_Premultiplied || fmt == QImage::Format_RGB32) {
+    const auto *row0 = reinterpret_cast<const std::uint32_t *>(image.constScanLine(0));
+    const std::uint32_t first = row0[0];
+    for (int y = 0; y < image.height(); y += stepY) {
+      const auto *row = reinterpret_cast<const std::uint32_t *>(image.constScanLine(y));
+      for (int x = 0; x < image.width(); x += stepX)
+        if (row[x] != first)
+          return false;
+    }
+    return true;
+  }
+  const QRgb first = image.pixel(0, 0);
   for (int y = 0; y < image.height(); y += stepY)
     for (int x = 0; x < image.width(); x += stepX)
       if (image.pixel(x, y) != first)
@@ -1332,15 +1458,19 @@ ManualCapture::Outcome ManualCapture::feed(const QImage &input) {
       est.error > kAmbiguousMaxError)
     est.motion = {MotionKind::Unmatchable, 0};
 
-  // Motion since the previous grab tells "at rest but looks different" (a
-  // video or hover UI changed in place) from real scrolling when the
-  // reference cannot be matched.
-  const bool atRest =
-      havePrevious_ &&
-      classifyMotion(previousGray_, gray, axis_).motion.kind ==
-          MotionKind::Stationary;
-  previousGray_ = gray;
-  havePrevious_ = true;
+  // Motion since the previous grab is only consulted when the reference is
+  // Unmatchable on the first uncommitted frame. Computing it lazily skips a
+  // full redundant classifyMotion() on every normal scrolling frame while
+  // always advancing previousGray_ on exit.
+  struct AdvancePrevious {
+    GrayView &dst;
+    bool &flag;
+    const GrayView &next;
+    ~AdvancePrevious() {
+      dst = next;
+      flag = true;
+    }
+  } advancePrevious{previousGray_, havePrevious_, gray};
 
   switch (est.motion.kind) {
   case MotionKind::Forward:
@@ -1370,7 +1500,9 @@ ManualCapture::Outcome ManualCapture::feed(const QImage &input) {
     return outcome(Event::Ambiguous, est);
   }
   case MotionKind::Unmatchable:
-    if (accumulator_->frameCount() == 1 && !pending_ && atRest) {
+    if (accumulator_->frameCount() == 1 && !pending_ && havePrevious_ &&
+        classifyMotion(previousGray_, gray, axis_).motion.kind ==
+            MotionKind::Stationary) {
       // Nothing committed yet and the page is at rest but no longer matches
       // the first frame: its content changed in place. Re-seed from the
       // current appearance, and nothing captured is lost.

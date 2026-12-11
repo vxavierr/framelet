@@ -64,10 +64,19 @@ QImage applyEdits(const QImage &source, const QVector<Edit> &edits,
  *  and which ends close to its content. Zero on edges that are not flat or
  *  already have room. */
 QMargins edgeRoom(const QImage &source);
+/** Pre-applies flat-edge breathing room once so multiple finishes (preview +
+ *  style thumbnails) can share the same prepared source without recomputing
+ *  edge detection or copying the capture repeatedly. */
+QImage prepareFramedSource(const QImage &capture, QMargins *outRoom = nullptr);
 /** The framed image. Flat edges get their edgeRoom first, except on Raw.
  *  Size caps apply after framing and before allocating the result. */
 QImage compose(const QImage &source, const Options &options,
                int maximumEdge = 0, qint64 maximumPixels = 0);
+/** Like compose(), reusing `preparedSource` from prepareFramedSource(rawCapture)
+ *  when `options.custom` is false and `options.style != 8`. */
+QImage composePrepared(const QImage &preparedSource, const QImage &rawCapture,
+                       const Options &options, int maximumEdge = 0,
+                       qint64 maximumPixels = 0);
 QImage demoImage(int variant = 0);
 /** The size compose() gives an image of `source` pixels with `room` from
  *  edgeRoom(). */

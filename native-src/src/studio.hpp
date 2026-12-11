@@ -145,7 +145,8 @@ class Studio final : public QObject {
   /** A short note about reading or copying the text, or empty. */
   Q_PROPERTY(QString textNote READ textNote NOTIFY changed)
 public:
-  explicit Studio(ImageStore *store, bool withDemo = true);
+  explicit Studio(ImageStore *store, bool withDemo = true,
+                  bool deferStartup = false);
   ~Studio() override;
   int revision() const { return m_revision; }
   bool hasImage() const { return !m_original.isNull(); }
@@ -203,12 +204,12 @@ public:
   };
   Notice finishNotice() const;
   QString recoveryAction() const;
-  QString originalsSummary() const { return m_originalsSummary; }
-  int originalsCount() const { return m_originalsCount; }
+  QString originalsSummary() const;
+  int originalsCount() const;
   QVariantList windowTargets() const { return m_windowTargets; }
   bool hasLastArea() const;
   MarkDocument *marks() { return &m_marks; }
-  QVariantList drafts() const { return m_drafts; }
+  QVariantList drafts() const;
   /** Whether each accepted capture also keeps a private, unedited copy. */
   bool keepOriginals() const;
   void setKeepOriginals(bool);
@@ -400,6 +401,7 @@ private:
   void scheduleRender();
   void persistOptions();
   void refreshDrafts();
+  void ensureStartupLoaded() const;
   void invalidateSaved();
   void finishQuick(int style, bool save);
   void captureImpl(bool region, int monitor, bool repeat,
@@ -424,7 +426,7 @@ private:
   QRectF m_previewCropBounds;
   QMargins m_edgeRoom;
   MarkDocument m_marks;
-  QVariantList m_drafts;
+  mutable QVariantList m_drafts;
   QTimer m_draftTimer;
   QString m_draftId;
   bool m_draftDirty = false;
@@ -433,10 +435,11 @@ private:
   int m_exportScale = 1;
   QString m_finishName;
   QString m_copyPreview;
-  QString m_name, m_status, m_directory, m_savedPath, m_backupPath,
-      m_originalsSummary;
+  QString m_name, m_status, m_directory, m_savedPath, m_backupPath;
+  mutable QString m_originalsSummary;
   int m_revision = 0, m_generation = 0;
-  int m_originalsCount = 0;
+  mutable int m_originalsCount = 0;
+  mutable bool m_startupLoaded = true;
   bool m_busy = false, m_rendering = false, m_demo = true;
   bool m_quickMode = false, m_recordingSelection = false;
   bool m_captureBarHidden = false;

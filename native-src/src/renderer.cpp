@@ -1,4 +1,5 @@
 #include "renderer.hpp"
+#include "fast-bridge.hpp"
 #include <QFont>
 #include <QFontMetrics>
 #include <QLinearGradient>
@@ -8,6 +9,10 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <mutex>
+#include <vector>
 
 namespace Frame {
 QStringList styleNames() {
@@ -188,9 +193,80 @@ static QPainterPath brushRibbon(const Edit &edit, QSize size, double radius) {
   path.closeSubpath();return path;
 }
 
+static void blurBoxFallback(QImage &img, QRect r, int radius) {
+  const int w = r.width(), h = r.height();
+  const int count = radius * 2 + 1;
+  const std::size_t rowBytes = static_cast<std::size_t>(w) * 4;
+  std::vector<std::uint8_t> horiz(rowBytes * static_cast<std::size_t>(h));
+  for (int y = 0; y < h; ++y) {
+    const auto *src = reinterpret_cast<const std::uint8_t *>(
+        img.constScanLine(r.y() + y) + r.x() * 4);
+    std::uint8_t *dst = horiz.data() + static_cast<std::size_t>(y) * rowBytes;
+    int s0 = src[0] * (radius + 1), s1 = src[1] * (radius + 1),
+        s2 = src[2] * (radius + 1), s3 = src[3] * (radius + 1);
+    for (int x = 1; x <= radius; ++x) {
+      const int cx = std::min(x, w - 1) * 4;
+      s0 += src[cx]; s1 += src[cx + 1]; s2 += src[cx + 2]; s3 += src[cx + 3];
+    }
+    for (int x = 0; x < w; ++x) {
+      const int d = x * 4;
+      dst[d] = static_cast<std::uint8_t>(s0 / count);
+      dst[d + 1] = static_cast<std::uint8_t>(s1 / count);
+      dst[d + 2] = static_cast<std::uint8_t>(s2 / count);
+      dst[d + 3] = static_cast<std::uint8_t>(s3 / count);
+      const int rem = std::clamp(x - radius, 0, w - 1) * 4;
+      const int add = std::clamp(x + radius + 1, 0, w - 1) * 4;
+      s0 += src[add] - src[rem];
+      s1 += src[add + 1] - src[rem + 1];
+      s2 += src[add + 2] - src[rem + 2];
+      s3 += src[add + 3] - src[rem + 3];
+    }
+  }
+  std::vector<int> colSum(rowBytes, 0);
+  {
+    const std::uint8_t *r0 = horiz.data();
+    for (std::size_t i = 0; i < rowBytes; ++i)
+      colSum[i] = r0[i] * (radius + 1);
+    for (int y = 1; y <= radius; ++y) {
+      const std::uint8_t *sr = horiz.data() + static_cast<std::size_t>(std::min(y, h - 1)) * rowBytes;
+      for (std::size_t i = 0; i < rowBytes; ++i)
+        colSum[i] += sr[i];
+    }
+  }
+  for (int y = 0; y < h; ++y) {
+    auto *dst = reinterpret_cast<std::uint8_t *>(img.scanLine(r.y() + y) + r.x() * 4);
+    for (std::size_t i = 0; i < rowBytes; ++i)
+      dst[i] = static_cast<std::uint8_t>(colSum[i] / count);
+    const int remY = std::clamp(y - radius, 0, h - 1);
+    const int addY = std::clamp(y + radius + 1, 0, h - 1);
+    if (remY != addY) {
+      const std::uint8_t *remR = horiz.data() + static_cast<std::size_t>(remY) * rowBytes;
+      const std::uint8_t *addR = horiz.data() + static_cast<std::size_t>(addY) * rowBytes;
+      for (std::size_t i = 0; i < rowBytes; ++i)
+        colSum[i] += int(addR[i]) - int(remR[i]);
+    }
+  }
+}
+
 QImage applyEdits(const QImage &source, const QVector<Edit> &edits,
                   bool applyCrop, QString *error) {
   if (error) error->clear();
+  if (source.isNull()) {
+    if (error) *error = "Could not allocate the edited image. Try again with a smaller image.";
+    return {};
+  }
+  if (edits.isEmpty()) {
+    if (source.format() == QImage::Format_ARGB32_Premultiplied &&
+        qFuzzyCompare(source.devicePixelRatio(), 1.0))
+      return source;
+    QImage converted = source.convertToFormat(QImage::Format_ARGB32_Premultiplied);
+    if (converted.isNull() || !converted.bits()) {
+      if (error) *error = "Could not allocate the edited image. Try again with a smaller image.";
+      return {};
+    }
+    converted.setDevicePixelRatio(1);
+    return converted;
+  }
   QImage img = source.convertToFormat(QImage::Format_ARGB32_Premultiplied);
   if (img.isNull() || !img.bits()) {
     if (error) *error = "Could not allocate the edited image. Try again with a smaller image.";
@@ -208,65 +284,11 @@ QImage applyEdits(const QImage &source, const QVector<Edit> &edits,
       continue;
     QRect r = pixelRect(img.size(), edit.from, edit.to);
     if (edit.type == "blur" && r.width() > 1 && r.height() > 1) {
-      const QImage region = img.copy(r);
       const int radius = blurRadius(edit, img.size());
-      QImage horizontal(region.size(), region.format());
-      QImage softened(region.size(), region.format());
-      if (region.isNull() || horizontal.isNull() || softened.isNull()) {
-        QPainter fallback(&img);
-        fallback.setCompositionMode(QPainter::CompositionMode_Source);
-        fallback.fillRect(r, QColor("#151a20"));
-        if (error) *error = "Could not allocate blur buffers. The area was redacted instead. Try again with a smaller image.";
-        continue;
+      if (!FastBridge::blurArgb32Box(img.bits(), static_cast<int>(img.bytesPerLine()),
+                                     r.x(), r.y(), r.width(), r.height(), radius)) {
+        blurBoxFallback(img, r, radius);
       }
-      for (int y = 0; y < region.height(); ++y) {
-        const QRgb *src = reinterpret_cast<const QRgb *>(region.constScanLine(y));
-        QRgb *dst = reinterpret_cast<QRgb *>(horizontal.scanLine(y));
-        int red = 0, green = 0, blue = 0, alpha = 0;
-        for (int x = -radius; x <= radius; ++x) {
-          const QRgb pixel = src[std::clamp(x, 0, region.width() - 1)];
-          red += qRed(pixel); green += qGreen(pixel);
-          blue += qBlue(pixel); alpha += qAlpha(pixel);
-        }
-        const int count = radius * 2 + 1;
-        for (int x = 0; x < region.width(); ++x) {
-          dst[x] = qRgba(red / count, green / count, blue / count,
-                         alpha / count);
-          const QRgb remove = src[std::clamp(x - radius, 0, region.width() - 1)];
-          const QRgb add = src[std::clamp(x + radius + 1, 0, region.width() - 1)];
-          red += qRed(add) - qRed(remove);
-          green += qGreen(add) - qGreen(remove);
-          blue += qBlue(add) - qBlue(remove);
-          alpha += qAlpha(add) - qAlpha(remove);
-        }
-      }
-      for (int x = 0; x < region.width(); ++x) {
-        int red = 0, green = 0, blue = 0, alpha = 0;
-        for (int y = -radius; y <= radius; ++y) {
-          const QRgb *row = reinterpret_cast<const QRgb *>(
-              horizontal.constScanLine(std::clamp(y, 0, region.height() - 1)));
-          const QRgb pixel = row[x];
-          red += qRed(pixel); green += qGreen(pixel);
-          blue += qBlue(pixel); alpha += qAlpha(pixel);
-        }
-        const int count = radius * 2 + 1;
-        for (int y = 0; y < region.height(); ++y) {
-          QRgb *row = reinterpret_cast<QRgb *>(softened.scanLine(y));
-          row[x] = qRgba(red / count, green / count, blue / count,
-                         alpha / count);
-          const QRgb *removeRow = reinterpret_cast<const QRgb *>(
-              horizontal.constScanLine(std::clamp(y - radius, 0, region.height() - 1)));
-          const QRgb *addRow = reinterpret_cast<const QRgb *>(
-              horizontal.constScanLine(std::clamp(y + radius + 1, 0, region.height() - 1)));
-          red += qRed(addRow[x]) - qRed(removeRow[x]);
-          green += qGreen(addRow[x]) - qGreen(removeRow[x]);
-          blue += qBlue(addRow[x]) - qBlue(removeRow[x]);
-          alpha += qAlpha(addRow[x]) - qAlpha(removeRow[x]);
-        }
-      }
-      QPainter blurPainter(&img);
-      blurPainter.setCompositionMode(QPainter::CompositionMode_Source);
-      blurPainter.drawImage(r.topLeft(), softened);
       continue;
     }
     QPainter p(&img);
@@ -416,21 +438,45 @@ QSize outputSize(QSize source, const Options &o, QMargins room) {
 
 static QColor hueColor(const QImage &img) {
   const QImage small =
-      img.scaled(96, 96, Qt::KeepAspectRatio, Qt::SmoothTransformation);
+      img.scaled(96, 96, Qt::KeepAspectRatio, Qt::SmoothTransformation)
+         .convertToFormat(QImage::Format_ARGB32);
   std::array<double, 72> votes{};
   double opaquePixels = 0;
-  for (int y = 0; y < small.height(); ++y)
+  constexpr double kInv255 = 1.0 / 255.0;
+  for (int y = 0; y < small.height(); ++y) {
+    const QRgb *row = reinterpret_cast<const QRgb *>(small.constScanLine(y));
     for (int x = 0; x < small.width(); ++x) {
-      const QColor c = small.pixelColor(x, y);
-      const double alpha = c.alphaF();
+      const QRgb px = row[x];
+      const int a = qAlpha(px);
+      const double alpha = a * kInv255;
       opaquePixels += alpha;
-      // Saturated highlights are useful evidence, including channels at 255.
-      // Reject near-black noise and neutral chrome, not bright greens/reds.
-      if (alpha < 0.1 || c.hsvSaturationF() < 0.12 || c.valueF() < 0.08)
+      if (alpha < 0.1)
         continue;
-      const int bin = std::clamp(int(c.hsvHueF() * 72), 0, 71);
-      votes[bin] += alpha * c.hsvSaturationF() * std::sqrt(c.valueF());
+      const double r = qRed(px) * kInv255;
+      const double g = qGreen(px) * kInv255;
+      const double b = qBlue(px) * kInv255;
+      const double maxC = std::max({r, g, b});
+      const double minC = std::min({r, g, b});
+      const double delta = maxC - minC;
+      const double sat = maxC > 0.0 ? delta / maxC : 0.0;
+      if (sat < 0.12 || maxC < 0.08)
+        continue;
+      double h = 0.0;
+      if (delta > 0.0) {
+        if (maxC == r)
+          h = (g - b) / delta;
+        else if (maxC == g)
+          h = 2.0 + (b - r) / delta;
+        else
+          h = 4.0 + (r - g) / delta;
+        h /= 6.0;
+        if (h < 0.0)
+          h += 1.0;
+      }
+      const int bin = std::clamp(int(h * 72), 0, 71);
+      votes[bin] += alpha * sat * std::sqrt(maxC);
     }
+  }
   int dominant = 0;
   double best = 0;
   for (int bin = 0; bin < 72; ++bin) {
@@ -469,135 +515,297 @@ static QImage shadowMask(QSize size, QRectF rect, double radius, int blur) {
     p.setBrush(QColor(0, 0, 0, 70));
     p.drawRoundedRect(rect, radius, radius);
   }
+  if (blur <= 0 || size.isEmpty())
+    return img;
+  if (FastBridge::shadowBoxBlurArgb32(img.bits(),
+                                      static_cast<int>(img.bytesPerLine()),
+                                      size.width(), size.height(), blur)) {
+    return img;
+  }
+  // Contiguous row-major alpha-plane fallback (bit-exact with original).
+  const int w = size.width(), h = size.height();
+  const int denom = blur * 2 + 1;
+  std::vector<std::uint8_t> a(static_cast<std::size_t>(w) * h);
+  std::vector<std::uint8_t> tmp(static_cast<std::size_t>(w) * h);
+  std::vector<int> colSum(static_cast<std::size_t>(w), 0);
+  for (int y = 0; y < h; ++y) {
+    const auto *row = reinterpret_cast<const QRgb *>(img.constScanLine(y));
+    std::uint8_t *dst = a.data() + static_cast<std::size_t>(y) * w;
+    for (int x = 0; x < w; ++x)
+      dst[x] = static_cast<std::uint8_t>(qAlpha(row[x]));
+  }
   for (int pass = 0; pass < 3; ++pass) {
-    for (int axis = 0; axis < 2; ++axis) {
-      QImage out(size, QImage::Format_ARGB32_Premultiplied);
-      out.fill(Qt::transparent);
-      const int length = axis == 0 ? size.width() : size.height(),
-                lines = axis == 0 ? size.height() : size.width();
-      auto alpha = [&](int pos, int line) {
-        return pos < 0 || pos >= length
-                   ? 0
-                   : qAlpha(img.pixel(axis == 0 ? pos : line,
-                                      axis == 0 ? line : pos));
-      };
-      for (int line = 0; line < lines; ++line) {
-        int sum = 0;
-        for (int i = -blur; i <= blur; ++i)
-          sum += alpha(i, line);
-        for (int i = 0; i < length; ++i) {
-          out.setPixel(axis == 0 ? i : line, axis == 0 ? line : i,
-                       qRgba(0, 0, 0, sum / (blur * 2 + 1)));
-          sum += alpha(i + blur + 1, line) - alpha(i - blur, line);
-        }
+    for (int y = 0; y < h; ++y) {
+      const std::uint8_t *sr = a.data() + static_cast<std::size_t>(y) * w;
+      std::uint8_t *dr = tmp.data() + static_cast<std::size_t>(y) * w;
+      int sum = 0;
+      const int initEnd = std::min(blur + 1, w);
+      for (int i = 0; i < initEnd; ++i)
+        sum += sr[i];
+      for (int i = 0; i < w; ++i) {
+        dr[i] = static_cast<std::uint8_t>(sum / denom);
+        const int add = (i + blur + 1 < w) ? sr[i + blur + 1] : 0;
+        const int rem = (i >= blur) ? sr[i - blur] : 0;
+        sum += add - rem;
       }
-      img = out;
     }
+    std::fill(colSum.begin(), colSum.end(), 0);
+    const int initEndY = std::min(blur + 1, h);
+    for (int y = 0; y < initEndY; ++y) {
+      const std::uint8_t *sr = tmp.data() + static_cast<std::size_t>(y) * w;
+      for (int x = 0; x < w; ++x)
+        colSum[x] += sr[x];
+    }
+    for (int y = 0; y < h; ++y) {
+      std::uint8_t *dr = a.data() + static_cast<std::size_t>(y) * w;
+      for (int x = 0; x < w; ++x)
+        dr[x] = static_cast<std::uint8_t>(colSum[x] / denom);
+      const bool hasAdd = y + blur + 1 < h;
+      const bool hasRem = y >= blur;
+      if (hasAdd && hasRem) {
+        const std::uint8_t *addR = tmp.data() + static_cast<std::size_t>(y + blur + 1) * w;
+        const std::uint8_t *remR = tmp.data() + static_cast<std::size_t>(y - blur) * w;
+        for (int x = 0; x < w; ++x)
+          colSum[x] += int(addR[x]) - int(remR[x]);
+      } else if (hasAdd) {
+        const std::uint8_t *addR = tmp.data() + static_cast<std::size_t>(y + blur + 1) * w;
+        for (int x = 0; x < w; ++x)
+          colSum[x] += addR[x];
+      } else if (hasRem) {
+        const std::uint8_t *remR = tmp.data() + static_cast<std::size_t>(y - blur) * w;
+        for (int x = 0; x < w; ++x)
+          colSum[x] -= remR[x];
+      }
+    }
+  }
+  for (int y = 0; y < h; ++y) {
+    auto *row = reinterpret_cast<QRgb *>(img.scanLine(y));
+    const std::uint8_t *sr = a.data() + static_cast<std::size_t>(y) * w;
+    for (int x = 0; x < w; ++x)
+      row[x] = static_cast<QRgb>(static_cast<std::uint32_t>(sr[x]) << 24);
   }
   return img;
 }
 
+namespace {
+struct EdgePixelReader {
+  const std::uint8_t *bits = nullptr;
+  qsizetype stride = 0;
+  int w = 0, h = 0;
+  bool rgbaOrder = false;
+  bool opaqueFormat = false;
+  QImage owned;
 
-// One line of pixels along an edge, `depth` lines in from it. Corners are
-// left out, since a window's rounded corner shows what is behind it.
-static QVector<QRgb> edgeLine(const QImage &image, int edge, int depth) {
-  const bool across = edge == 0 || edge == 2; // top or bottom: a row
-  const int length = across ? image.width() : image.height();
-  const int corner = std::min(16, length / 10);
-  QVector<QRgb> line;
-  line.reserve(length - 2 * corner);
-  for (int i = corner; i < length - corner; ++i) {
-    const int x = across ? i : edge == 3 ? depth : image.width() - 1 - depth;
-    const int y = across ? (edge == 0 ? depth : image.height() - 1 - depth) : i;
-    line << image.pixel(x, y);
+  explicit EdgePixelReader(const QImage &source) {
+    const auto fmt = source.format();
+    const bool directBgra = fmt == QImage::Format_ARGB32 ||
+                            fmt == QImage::Format_ARGB32_Premultiplied ||
+                            fmt == QImage::Format_RGB32;
+    const bool directRgba = fmt == QImage::Format_RGBA8888 ||
+                            fmt == QImage::Format_RGBA8888_Premultiplied ||
+                            fmt == QImage::Format_RGBX8888;
+    const QImage *img = &source;
+    if (!directBgra && !directRgba) {
+      owned = source.convertToFormat(QImage::Format_ARGB32);
+      img = &owned;
+    } else {
+      rgbaOrder = directRgba;
+      opaqueFormat =
+          fmt == QImage::Format_RGB32 || fmt == QImage::Format_RGBX8888;
+    }
+    bits = img->constBits();
+    stride = img->bytesPerLine();
+    w = img->width();
+    h = img->height();
   }
-  return line;
-}
-static QRgb median(const QVector<QRgb> &pixels) {
+
+  inline QRgb at(int x, int y) const {
+    const std::uint8_t *p = bits + static_cast<std::size_t>(y) * stride + x * 4;
+    if (rgbaOrder) {
+      return qRgba(p[0], p[1], p[2], opaqueFormat ? 255 : p[3]);
+    }
+    QRgb px;
+    std::memcpy(&px, p, sizeof(px));
+    return opaqueFormat ? (px | 0xff000000u) : px;
+  }
+};
+
+QRgb edgeMedian(const EdgePixelReader &reader, int edge) {
+  const bool across = edge == 0 || edge == 2;
+  const int length = across ? reader.w : reader.h;
+  const int corner = std::min(16, length / 10);
+  const int count = length - 2 * corner;
+  if (count <= 0)
+    return qRgb(0, 0, 0);
   std::array<std::array<int, 256>, 3> counts{};
-  for (QRgb pixel : pixels) {
-    ++counts[0][qRed(pixel)];
-    ++counts[1][qGreen(pixel)];
-    ++counts[2][qBlue(pixel)];
+  if (across) {
+    const int y = edge == 0 ? 0 : reader.h - 1;
+    for (int x = corner; x < length - corner; ++x) {
+      const QRgb px = reader.at(x, y);
+      ++counts[0][qRed(px)];
+      ++counts[1][qGreen(px)];
+      ++counts[2][qBlue(px)];
+    }
+  } else {
+    const int x = edge == 3 ? 0 : reader.w - 1;
+    for (int y = corner; y < length - corner; ++y) {
+      const QRgb px = reader.at(x, y);
+      ++counts[0][qRed(px)];
+      ++counts[1][qGreen(px)];
+      ++counts[2][qBlue(px)];
+    }
   }
   int channel[3];
   for (int c = 0; c < 3; ++c) {
     int seen = 0, value = 0;
-    while (value < 255 && (seen += counts[c][value]) * 2 < pixels.size())
+    while (value < 255 && (seen += counts[c][value]) * 2 < count)
       ++value;
     channel[c] = value;
   }
   return qRgb(channel[0], channel[1], channel[2]);
 }
-// Every inspected pixel must be close to `color`. A short header or footer
-// still matters on a tall scrollshot: ignoring it can extend a scrollbar.
-static bool flat(const QVector<QRgb> &line, QRgb color) {
-  if (line.isEmpty())
+
+bool edgeLineFlat(const EdgePixelReader &reader, int edge, int depth, QRgb color) {
+  const bool across = edge == 0 || edge == 2;
+  const int length = across ? reader.w : reader.h;
+  const int corner = std::min(16, length / 10);
+  if (corner >= length - corner)
     return false;
-  for (QRgb pixel : line)
-    if (qAlpha(pixel) != 255 ||
-        std::max({std::abs(qRed(pixel) - qRed(color)),
-                  std::abs(qGreen(pixel) - qGreen(color)),
-                  std::abs(qBlue(pixel) - qBlue(color))}) > 8)
-      return false;
+  const int cr = qRed(color), cg = qGreen(color), cb = qBlue(color);
+  auto matches = [cr, cg, cb](QRgb px) {
+    return qAlpha(px) == 255 &&
+           std::abs(qRed(px) - cr) <= 8 &&
+           std::abs(qGreen(px) - cg) <= 8 &&
+           std::abs(qBlue(px) - cb) <= 8;
+  };
+  if (across) {
+    const int y = edge == 0 ? depth : reader.h - 1 - depth;
+    for (int x = corner; x < length - corner; ++x)
+      if (!matches(reader.at(x, y)))
+        return false;
+  } else {
+    const int x = edge == 3 ? depth : reader.w - 1 - depth;
+    for (int y = corner; y < length - corner; ++y)
+      if (!matches(reader.at(x, y)))
+        return false;
+  }
   return true;
 }
-static QRgb edgeColor(const QImage &image, int edge) {
-  return median(edgeLine(image, edge, 0));
-}
 
-QMargins edgeRoom(const QImage &source) {
+struct EdgeAnalysis {
+  QMargins room;
+  std::array<QRgb, 4> colors{};
+};
+
+EdgeAnalysis analyzeEdges(const QImage &source) {
+  EdgeAnalysis result;
   if (source.isNull())
-    return {};
-  const QImage image = source.format() == QImage::Format_ARGB32 ||
-                               source.format() == QImage::Format_RGB32
-                           ? source
-                           : source.convertToFormat(QImage::Format_ARGB32);
-  // About 4 percent of the short side, at least 12 pixels: enough to read
-  // as breathing room without changing the shape of the capture.
-  const int shortSide = std::min(image.width(), image.height());
+    return result;
+  const int shortSide = std::min(source.width(), source.height());
   if (shortSide < 120)
-    return {};
+    return result;
+  const EdgePixelReader reader(source);
   const int room = std::clamp(qRound(shortSide * 0.04), 12, 48);
   int add[4] = {0, 0, 0, 0}; // top, right, bottom, left
   for (int edge = 0; edge < 4; ++edge) {
-    const QRgb color = edgeColor(image, edge);
-    // A strip a few pixels wide has to be flat before it counts.
+    const QRgb color = edgeMedian(reader, edge);
+    result.colors[edge] = color;
     int depth = 0;
-    while (depth < room && flat(edgeLine(image, edge, depth), color))
+    while (depth < room && edgeLineFlat(reader, edge, depth, color))
       ++depth;
     if (depth >= 3)
       add[edge] = room - depth;
   }
-  return {add[3], add[0], add[1], add[2]};
+  result.room = {add[3], add[0], add[1], add[2]};
+  return result;
 }
-// The capture with its flat edges carried outward in their own color.
-static QImage withEdgeRoom(const QImage &source, QMargins room) {
+
+QImage withEdgeRoom(const QImage &source, const EdgeAnalysis &analysis) {
+  const QMargins &room = analysis.room;
   if (room.isNull())
     return source;
-  QImage image = source.convertToFormat(QImage::Format_ARGB32_Premultiplied);
+  const QImage image = source.format() == QImage::Format_ARGB32_Premultiplied
+                           ? source
+                           : source.convertToFormat(QImage::Format_ARGB32_Premultiplied);
   QImage result(image.size().grownBy(room), image.format());
   QPainter p(&result);
   const QRect inside(room.left(), room.top(), image.width(), image.height());
-  // Sides first, then top and bottom across the full width, so corners
-  // take the top or bottom color.
   if (room.left())
-    p.fillRect(0, 0, room.left(), result.height(), QColor(edgeColor(image, 3)));
+    p.fillRect(0, 0, room.left(), result.height(), QColor(analysis.colors[3]));
   if (room.right())
     p.fillRect(inside.right() + 1, 0, room.right(), result.height(),
-               QColor(edgeColor(image, 1)));
+               QColor(analysis.colors[1]));
   if (room.top())
-    p.fillRect(0, 0, result.width(), room.top(), QColor(edgeColor(image, 0)));
+    p.fillRect(0, 0, result.width(), room.top(), QColor(analysis.colors[0]));
   if (room.bottom())
     p.fillRect(0, inside.bottom() + 1, result.width(), room.bottom(),
-               QColor(edgeColor(image, 2)));
+               QColor(analysis.colors[2]));
   p.setCompositionMode(QPainter::CompositionMode_Source);
   p.drawImage(inside.topLeft(), image);
   return result;
 }
 
+QImage paperGrainTile(double paper) {
+  const double clamped = std::clamp(paper, 0., 1.);
+  const int key = qRound(clamped * 10000.0);
+  static std::mutex cacheMutex;
+  static int cachedKey = -1;
+  static QImage cachedTile;
+  {
+    std::lock_guard<std::mutex> lock(cacheMutex);
+    if (cachedKey == key && !cachedTile.isNull())
+      return cachedTile;
+  }
+  QImage grain(96, 96, QImage::Format_ARGB32_Premultiplied);
+  for (int y = 0; y < 96; ++y) {
+    auto *row = reinterpret_cast<QRgb *>(grain.scanLine(y));
+    for (int x = 0; x < 96; ++x) {
+      quint32 hash = quint32(x + y * 96 + 17) * 0x45d9f3b;
+      hash = (hash ^ (hash >> 16)) * 0x45d9f3b;
+      hash ^= hash >> 16;
+      const int alpha = qRound((2 + (hash >> 8) % 15) * clamped);
+      const quint32 a = static_cast<quint32>(alpha);
+      // In ARGB32_Premultiplied, white with alpha `a` has RGB = a; black has RGB = 0.
+      row[x] = (hash & 1) ? ((a << 24) | (a << 16) | (a << 8) | a) : (a << 24);
+    }
+  }
+  {
+    std::lock_guard<std::mutex> lock(cacheMutex);
+    cachedKey = key;
+    cachedTile = grain;
+  }
+  return grain;
+}
+} // namespace
+
+QMargins edgeRoom(const QImage &source) {
+  return analyzeEdges(source).room;
+}
+
+QImage prepareFramedSource(const QImage &capture, QMargins *outRoom) {
+  if (capture.isNull()) {
+    if (outRoom) *outRoom = {};
+    return {};
+  }
+  const EdgeAnalysis analysis = analyzeEdges(capture);
+  if (outRoom)
+    *outRoom = analysis.room;
+  return withEdgeRoom(capture, analysis);
+}
+
 QImage compose(const QImage &capture, const Options &o, int maxEdge,
                qint64 maxPixels) {
+  if (capture.isNull())
+    return {};
+  if (o.style == 8 && !o.custom)
+    return composePrepared({}, capture, o, maxEdge, maxPixels);
+  if (o.custom)
+    return composePrepared(capture, capture, o, maxEdge, maxPixels);
+  return composePrepared(prepareFramedSource(capture), capture, o, maxEdge, maxPixels);
+}
+
+QImage composePrepared(const QImage &preparedSource, const QImage &capture,
+                       const Options &o, int maxEdge, qint64 maxPixels) {
   if (capture.isNull())
     return {};
   const auto bounded = [maxEdge, maxPixels](QSize size) {
@@ -618,7 +826,9 @@ QImage compose(const QImage &capture, const Options &o, int maxEdge,
                : capture.scaled(target, Qt::IgnoreAspectRatio,
                                 Qt::SmoothTransformation);
   }
-  QImage source = o.custom ? capture : withEdgeRoom(capture, edgeRoom(capture));
+  QImage source = o.custom ? capture
+                           : (preparedSource.isNull() ? prepareFramedSource(capture)
+                                                      : preparedSource);
   if (o.custom && (o.inset > 0 || o.titlebar)) {
     const int inset = qRound(std::min(source.width(),source.height()) * std::clamp(o.inset,0.,0.15));
     const int header = o.titlebar ? 36 : 0;
@@ -642,7 +852,6 @@ QImage compose(const QImage &capture, const Options &o, int maxEdge,
   QImage result(target, QImage::Format_ARGB32_Premultiplied);
   if (result.isNull())
     return {};
-  result.fill(Qt::transparent);
   QPainter p(&result);
   p.setRenderHints(QPainter::Antialiasing | QPainter::SmoothPixmapTransform);
   QColor first, second;
@@ -694,18 +903,23 @@ QImage compose(const QImage &capture, const Options &o, int maxEdge,
     second=o.backgroundMode=="solid" ? first : o.backgroundEnd;
     if (o.backgroundMode=="transparent") first=second=Qt::transparent;
   }
-  QLinearGradient gradient(0, 0, target.width(), target.height());
-  gradient.setColorAt(0, first);
-  gradient.setColorAt(1, second);
-  p.fillRect(result.rect(), gradient);
-  if (o.custom && o.paper>0 && o.backgroundMode!="transparent") {
-    QImage grain(96,96,QImage::Format_ARGB32_Premultiplied);grain.fill(Qt::transparent);
-    for(int y=0;y<96;++y)for(int x=0;x<96;++x) {
-      quint32 hash=quint32(x+y*96+17)*0x45d9f3b;hash=(hash^(hash>>16))*0x45d9f3b;hash^=hash>>16;
-      const int ink=(hash&1)?255:0, alpha=qRound((2+(hash>>8)%15)*std::clamp(o.paper,0.,1.));
-      grain.setPixelColor(x,y,QColor(ink,ink,ink,alpha));
+  const bool transparentBg = o.custom && o.backgroundMode == "transparent";
+  if (transparentBg) {
+    result.fill(Qt::transparent);
+  } else {
+    p.setCompositionMode(QPainter::CompositionMode_Source);
+    if (first == second) {
+      p.fillRect(result.rect(), first);
+    } else {
+      QLinearGradient gradient(0, 0, target.width(), target.height());
+      gradient.setColorAt(0, first);
+      gradient.setColorAt(1, second);
+      p.fillRect(result.rect(), gradient);
     }
-    p.fillRect(result.rect(),QBrush(grain));
+    p.setCompositionMode(QPainter::CompositionMode_SourceOver);
+  }
+  if (o.custom && o.paper>0 && o.backgroundMode!="transparent") {
+    p.fillRect(result.rect(), QBrush(paperGrainTile(o.paper)));
   }
   if (!o.custom && (o.style == 3 || o.style == 7 || o.style == 2)) {
     QRadialGradient glow(target.width() * 0.8, target.height() * 0.05,
@@ -741,7 +955,14 @@ QImage compose(const QImage &capture, const Options &o, int maxEdge,
   clip.addRoundedRect(card, radius, radius);
   p.save();
   p.setClipPath(clip);
-  p.drawImage(card, source);
+  if (std::abs(scale - 1.0) < 1e-6 &&
+      std::abs(card.x() - std::round(card.x())) < 1e-6 &&
+      std::abs(card.y() - std::round(card.y())) < 1e-6) {
+    p.setRenderHint(QPainter::SmoothPixmapTransform, false);
+    p.drawImage(QPoint(qRound(card.x()), qRound(card.y())), source);
+  } else {
+    p.drawImage(card, source);
+  }
   p.restore();
   p.setBrush(Qt::NoBrush);
   p.setPen(

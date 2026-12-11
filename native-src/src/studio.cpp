@@ -1,6 +1,8 @@
 #include "history.hpp"
 #include "studio.hpp"
+#include "fast-bridge.hpp"
 #include "file-picker.hpp"
+#include "hypr-ipc.hpp"
 #include "capture-session.hpp"
 #include "capture.hpp"
 #include "displays.hpp"
@@ -179,7 +181,7 @@ Control placeControl(const QList<Display> &displays, const QString &captured,
 }
 } // namespace ScrollUi
 
-Studio::Studio(ImageStore *store, bool withDemo) : m_store(store) {
+Studio::Studio(ImageStore *store, bool withDemo, bool deferStartup) : m_store(store) {
   m_marks.setLockCheck([this] { return m_busy; });
   connect(&m_marks, &MarkDocument::edited, this, [this](bool modified) {
     if (modified)
@@ -254,11 +256,16 @@ Studio::Studio(ImageStore *store, bool withDemo) : m_store(store) {
                                         QStandardPaths::PicturesLocation) +
                                         "/Framelet")
       .toString();
-  m_originalsSummary = summarizeOriginals(&m_originalsCount);
   m_draftTimer.setSingleShot(true);
   m_draftTimer.setInterval(250);
   connect(&m_draftTimer, &QTimer::timeout, this, &Studio::saveDraftNow);
-  refreshDrafts();
+  if (deferStartup) {
+    m_startupLoaded = false;
+  } else {
+    m_originalsSummary = summarizeOriginals(&m_originalsCount);
+    refreshDrafts();
+    m_startupLoaded = true;
+  }
   connect(qGuiApp, &QGuiApplication::screenAdded, this,
           [this](QScreen *) { emit changed(); });
   connect(qGuiApp, &QGuiApplication::screenRemoved, this,
@@ -393,6 +400,55 @@ bool Studio::keepOriginals() const {
 bool Studio::autoSaveScreenshots() const {
   return QSettings().value("autoSaveScreenshots", true).toBool();
 }
+static bool encodePngFast(const QImage &image, QByteArray &png,
+                          bool fastClipboard = false, QString *error = nullptr) {
+  if (image.isNull()) {
+    if (error) *error = "Could not encode an empty image.";
+    return false;
+  }
+  if (FastBridge::encodePng(image, png, 1, fastClipboard ? 2 : 0))
+    return true;
+  QImage toWrite = image;
+  if (!toWrite.textKeys().isEmpty()) {
+    QImage clean(toWrite.size(), QImage::Format_ARGB32_Premultiplied);
+    clean.fill(Qt::transparent);
+    QPainter painter(&clean);
+    painter.drawImage(0, 0, toWrite);
+    toWrite = std::move(clean);
+  }
+  png.clear();
+  QBuffer buffer(&png);
+  buffer.open(QIODevice::WriteOnly);
+  QImageWriter writer(&buffer, "png");
+  writer.setCompression(60);
+  if (!writer.write(toWrite)) {
+    if (error) *error = writer.errorString();
+    return false;
+  }
+  return true;
+}
+static bool writeBytesAtomic(const QString &path, const QByteArray &bytes,
+                             QString &error, bool privateFile = false) {
+  QSaveFile file(path);
+  if (!file.open(QIODevice::WriteOnly)) {
+    error = file.errorString();
+    return false;
+  }
+  if (privateFile &&
+      !file.setPermissions(QFile::ReadOwner | QFile::WriteOwner)) {
+    error = "Could not set private permissions on the original backup.";
+    return false;
+  }
+  if (file.write(bytes) != bytes.size()) {
+    error = file.errorString();
+    return false;
+  }
+  if (!file.commit()) {
+    error = file.errorString();
+    return false;
+  }
+  return true;
+}
 static bool copyPngBytes(const QByteArray &png, QString &error);
 bool Studio::copyOnCapture() const {
   return QSettings().value("copyOnCapture", false).toBool();
@@ -431,10 +487,8 @@ void Studio::copyNewCapture() {
     return;
   m_captureCopy = QtConcurrent::run([image = m_original] {
     QByteArray png;
-    QBuffer buffer(&png);
-    buffer.open(QIODevice::WriteOnly);
     QString error;
-    if (image.save(&buffer, "PNG"))
+    if (encodePngFast(image, png, true))
       copyPngBytes(png, error);
   });
 }
@@ -506,7 +560,7 @@ void Studio::scheduleRender() {
         const QImage uncropped = Frame::applyEdits(source, edits, false, &result.error);
         const QImage working = Frame::cropImage(uncropped, edits);
         result.workingSize = working.size();
-        result.edgeRoom = Frame::edgeRoom(working);
+        const QImage preparedWorking = Frame::prepareFramedSource(working, &result.edgeRoom);
         // Scale by a pixel budget, not by the long edge alone: a 20000 pixel
         // page shown at 1600 keeps only a sliver of width, which makes
         // annotating and cropping guesswork. At 6 megapixels it stays wide
@@ -526,20 +580,26 @@ void Studio::scheduleRender() {
           // Framing and aspect changes can grow the image again, so cap the
           // composed result before its allocation too.
           result.preview = Frame::compose(
-              scaledTo(working, kPreviewPixels, kPreviewMaxEdge), options,
-              kPreviewMaxEdge, kPreviewPixels);
+              result.source, options, kPreviewMaxEdge, kPreviewPixels);
         } else {
-          result.preview = Frame::compose(working, options, 1600);
+          result.preview = Frame::composePrepared(preparedWorking, working,
+                                                  options, 1600);
         }
-        const QImage thumbSource =
-            tall ? scaledTo(working, kThumbnailPixels, kPreviewMaxEdge)
-                 : working;
-        for (int i = 0; thumbnails && i < 9; ++i) {
-          auto opt = options;
-          opt.style = i;
-          result.thumbnails.append(
-              Frame::compose(thumbSource, opt, tall ? kPreviewMaxEdge : 640,
-                             tall ? kThumbnailPixels : 0));
+        if (thumbnails) {
+          const QImage thumbSource =
+              tall ? scaledTo(working, kThumbnailPixels, kPreviewMaxEdge)
+                   : working;
+          const QImage thumbPrepared =
+              tall ? Frame::prepareFramedSource(thumbSource)
+                   : preparedWorking;
+          result.thumbnails.reserve(9);
+          for (int i = 0; i < 9; ++i) {
+            auto opt = options;
+            opt.style = i;
+            result.thumbnails.append(Frame::composePrepared(
+                thumbPrepared, thumbSource, opt,
+                tall ? kPreviewMaxEdge : 640, tall ? kThumbnailPixels : 0));
+          }
         }
         return result;
       }));
@@ -657,7 +717,7 @@ void Studio::revealSaved() {
     QDesktopServices::openUrl(
         QUrl::fromLocalFile(QFileInfo(m_savedPath).absolutePath()));
 }
-void Studio::refreshDrafts() {
+static QVariantList readDraftsList() {
   QVariantList drafts;
   const QDir directory(draftsDirectory());
   const auto files = directory.entryInfoList({"*.json"}, QDir::Files | QDir::NoSymLinks,
@@ -682,7 +742,30 @@ void Studio::refreshDrafts() {
         {"image", QUrl::fromLocalFile(directory.filePath(id + ".png")).toString()},
         {"exported", QFileInfo::exists(document.value("savedPath").toString())}});
   }
-  m_drafts = drafts;
+  return drafts;
+}
+void Studio::ensureStartupLoaded() const {
+  if (m_startupLoaded)
+    return;
+  m_originalsSummary = summarizeOriginals(&m_originalsCount);
+  m_drafts = readDraftsList();
+  m_startupLoaded = true;
+}
+QString Studio::originalsSummary() const {
+  ensureStartupLoaded();
+  return m_originalsSummary;
+}
+int Studio::originalsCount() const {
+  ensureStartupLoaded();
+  return m_originalsCount;
+}
+QVariantList Studio::drafts() const {
+  ensureStartupLoaded();
+  return m_drafts;
+}
+void Studio::refreshDrafts() {
+  m_drafts = readDraftsList();
+  m_startupLoaded = true;
   emit changed();
 }
 bool Studio::saveDraftNow() {
@@ -712,15 +795,10 @@ bool Studio::saveDraftNow() {
     m_draftId = QUuid::createUuid().toString(QUuid::Id128);
   const QString sourcePath = directory + "/" + m_draftId + ".png";
   if (!QFileInfo::exists(sourcePath)) {
-    QSaveFile source(sourcePath);
-    if (!source.open(QIODevice::WriteOnly) ||
-        !source.setPermissions(QFile::ReadOwner | QFile::WriteOwner)) {
-      m_status = tr("Could not save the private draft image.");
-      emit changed();
-      return false;
-    }
-    QImageWriter writer(&source, "png");
-    if (!writer.write(m_original) || !source.commit()) {
+    QByteArray draftPng;
+    QString draftErr;
+    if (!encodePngFast(m_original, draftPng, false, &draftErr) ||
+        !writeBytesAtomic(sourcePath, draftPng, draftErr, true)) {
       m_status = tr("Could not finish saving the private draft image.");
       emit changed();
       return false;
@@ -870,27 +948,10 @@ void Studio::clearOriginals() {
 
 static bool writePng(const QString &path, const QImage &image, QString &error,
                      bool privateFile = false) {
-  QSaveFile file(path);
-  if (!file.open(QIODevice::WriteOnly)) {
-    error = file.errorString();
+  QByteArray png;
+  if (!encodePngFast(image, png, false, &error))
     return false;
-  }
-  if (privateFile &&
-      !file.setPermissions(QFile::ReadOwner | QFile::WriteOwner)) {
-    error = "Could not set private permissions on the original backup.";
-    return false;
-  }
-  QImageWriter writer(&file, "png");
-  writer.setCompression(60);
-  if (!writer.write(image)) {
-    error = writer.errorString();
-    return false;
-  }
-  if (!file.commit()) {
-    error = file.errorString();
-    return false;
-  }
-  return true;
+  return writeBytesAtomic(path, png, error, privateFile);
 }
 static bool copyPngBytes(const QByteArray &png, QString &error) {
   QProcess clipboard;
@@ -1040,15 +1101,9 @@ void Studio::accept() {
       return r;
     }
     QImage composed = Frame::compose(edited, options);
-    // A fresh raster strips imported PNG text and other source metadata,
-    // including in Raw mode.
-    QImage flattened(composed.size(), QImage::Format_ARGB32_Premultiplied);
-    flattened.fill(Qt::transparent);
-    {
-      QPainter painter(&flattened);
-      painter.drawImage(0, 0, composed);
-    }
-    if (!writePng(path, flattened, r.error)) {
+    QByteArray png;
+    if (!encodePngFast(composed, png, false, &r.error) ||
+        !writeBytesAtomic(path, png, r.error)) {
       r.error = tr("Could not save image: ") + r.error;
       return r;
     }
@@ -1063,7 +1118,7 @@ void Studio::accept() {
       if (!r.backupSaved && r.backupError.isEmpty())
         r.backupError = "Could not create the original backup folder.";
     }
-    r.copied = copyPng(path, r.copyError);
+    r.copied = copyPngBytes(png, r.copyError);
     return r;
   }));
 }
@@ -1353,17 +1408,13 @@ void Studio::acquireCapture(bool region, int monitor, bool repeat,
         watcher->setFuture(QtConcurrent::run([requested, screens, region,
                                               repeat, grab]() mutable {
           if (requested.isEmpty()) {
-            QProcess process;
-            process.start("hyprctl", {"-j", "monitors"});
-            if (!process.waitForFinished(2000)) {
-              process.kill();
-              process.waitForFinished();
+            QByteArray rawMonitors;
+            if (!HyprIpc::call({"-j", "monitors"}, rawMonitors, 2000)) {
               return SelectionCapture{
                   {{}, "Could not identify the active display."}, {}};
             }
             const QJsonArray outputs =
-                QJsonDocument::fromJson(process.readAllStandardOutput())
-                    .array();
+                QJsonDocument::fromJson(rawMonitors).array();
             for (const auto &value : outputs) {
               auto output = value.toObject();
               if (output.value("focused").toBool())
@@ -1375,14 +1426,9 @@ void Studio::acquireCapture(bool region, int monitor, bool repeat,
           SelectionCapture result;
           if (region || repeat) {
             auto query = [](const QString &what) {
-              QProcess p;
-              p.start("hyprctl", {"-j", what});
-              if (!p.waitForFinished(1000)) {
-                p.kill();
-                p.waitForFinished();
-                return QJsonArray{};
-              }
-              return QJsonDocument::fromJson(p.readAllStandardOutput()).array();
+              return QJsonDocument::fromJson(
+                         HyprIpc::query({"-j", what}, 1000))
+                  .array();
             };
             const auto monitors = query("monitors");
             const auto clients = query("clients");
@@ -1397,10 +1443,9 @@ void Studio::acquireCapture(bool region, int monitor, bool repeat,
             result.targets =
                 WindowTargets::fromHyprland(monitors, clients, requested);
             // The display under the pointer answers F before the pointer moves.
-            QProcess cursor;
-            cursor.start("hyprctl", {"-j", "cursorpos"});
-            if (cursor.waitForFinished(1000)) {
-              const auto at = QJsonDocument::fromJson(cursor.readAllStandardOutput()).object();
+            QByteArray cursorOut;
+            if (HyprIpc::call({"-j", "cursorpos"}, cursorOut, 1000)) {
+              const auto at = QJsonDocument::fromJson(cursorOut).object();
               const QPointF point(at.value("x").toDouble(), at.value("y").toDouble());
               for (const auto &value : monitors) {
                 const auto m = value.toObject();
@@ -1413,9 +1458,6 @@ void Studio::acquireCapture(bool region, int monitor, bool repeat,
                                      .contains(point))
                   result.pointer = m.value("name").toString();
               }
-            } else {
-              cursor.kill();
-              cursor.waitForFinished();
             }
           }
           result.screens =
@@ -1726,28 +1768,18 @@ void Studio::copyQuick() {
       result.error = result.renderError;
       return result;
     }
-    const QSize output = Frame::outputSize(edited.size(), options, Frame::edgeRoom(edited));
+    QMargins edgeRoom;
+    const QImage prepared = Frame::prepareFramedSource(edited, &edgeRoom);
+    const QSize output = Frame::outputSize(edited.size(), options, edgeRoom);
     if (qint64(output.width()) * output.height() > 80000000) {
       result.error = "This canvas would exceed 80 megapixels. Use a smaller border "
                      "or a different aspect ratio.";
       return result;
     }
-    const QImage composed = Frame::compose(edited, options);
-    QImage flattened(composed.size(), QImage::Format_ARGB32_Premultiplied);
-    flattened.fill(Qt::transparent);
-    {
-      QPainter painter(&flattened);
-      painter.drawImage(0, 0, composed);
-    }
+    const QImage composed = Frame::composePrepared(prepared, edited, options);
     QByteArray png;
-    QBuffer buffer(&png);
-    buffer.open(QIODevice::WriteOnly);
-    QImageWriter writer(&buffer, "png");
-    writer.setCompression(60);
-    if (!writer.write(flattened)) {
-      result.error = writer.errorString();
+    if (!encodePngFast(composed, png, true, &result.error))
       return result;
-    }
     if (!copyPngBytes(png, result.error))
       return result;
     if (!notificationPreview)
@@ -2010,30 +2042,32 @@ void Studio::deliverInline(bool save) {
     Result r;
     // An early "copy right away" must not land after this copy or path.
     pendingCopy.waitForFinished();
-    const QString folder = save ? directory : QStandardPaths::writableLocation(QStandardPaths::RuntimeLocation) + "/framelet";
-    if (!QDir().mkpath(folder)) { r.error = tr("Could not create the folder."); return r; }
-    r.path = save ? capturePath(QFileInfo(folder).absoluteFilePath(), format=="jpeg" ? "jpg" : "png")
-                  : folder + "/Framelet-" + QUuid::createUuid().toString(QUuid::Id128) + ".png";
     const QImage marked=Frame::applyEdits(source, edits);
-    const QSize output=Frame::outputSize(marked.size(),options,options.custom ? QMargins() : Frame::edgeRoom(marked))*scale;
+    QMargins edgeRoom;
+    const QImage prepared = options.custom ? marked : Frame::prepareFramedSource(marked, &edgeRoom);
+    const QSize output=Frame::outputSize(marked.size(),options,options.custom ? QMargins() : edgeRoom)*scale;
     if(output.width()>32000 || output.height()>32000 || qint64(output.width())*output.height()>50000000) { r.error = tr("The composition is over the size limit. Reduce the margin or the aspect ratio."); return r; }
-    const QImage composed = Frame::compose(marked, options);
-    QImage edited(composed.size(),QImage::Format_ARGB32_Premultiplied);edited.fill(Qt::transparent);
-    { QPainter painter(&edited);painter.drawImage(0,0,composed); }
-    if (edited.isNull()) { r.error = tr("Could not compose the image."); return r; }
-    if(scale>1) edited=edited.scaled(output,Qt::IgnoreAspectRatio,Qt::SmoothTransformation);
-    if(save && format=="jpeg") {
-      QImage opaque(edited.size(),QImage::Format_RGB32);opaque.fill(Qt::white);
-      {QPainter painter(&opaque);painter.drawImage(0,0,edited);}
+    QImage composed = Frame::composePrepared(prepared, marked, options);
+    if (composed.isNull()) { r.error = tr("Could not compose the image."); return r; }
+    if(scale>1) composed=composed.scaled(output,Qt::IgnoreAspectRatio,Qt::SmoothTransformation);
+    if (!save) {
+      QByteArray png;
+      if (!encodePngFast(composed, png, true, &r.error)) return r;
+      r.ok = copyPngBytes(png, r.error);
+      return r;
+    }
+    const QString folder = directory;
+    if (!QDir().mkpath(folder)) { r.error = tr("Could not create the folder."); return r; }
+    r.path = capturePath(QFileInfo(folder).absoluteFilePath(), format=="jpeg" ? "jpg" : "png");
+    if(format=="jpeg") {
+      QImage opaque(composed.size(),QImage::Format_RGB32);opaque.fill(Qt::white);
+      {QPainter painter(&opaque);painter.drawImage(0,0,composed);}
       QSaveFile file(r.path);if(!file.open(QIODevice::WriteOnly)){r.error=tr("Could not save the image.");return r;}
       QImageWriter writer(&file,"JPEG");writer.setQuality(95);
       if(!writer.write(opaque) || !file.commit()){r.error=tr("Could not save the JPEG.");return r;}
-    } else if (!writePng(r.path, edited, r.error, !save)) return r;
-    if (save) {
-      r.ok = true;
-      if (copyPath) r.pathCopied = copyPlainText(r.path);
-    }
-    else { r.ok = copyPng(r.path, r.error); QFile::remove(r.path); }
+    } else if (!writePng(r.path, composed, r.error, false)) return r;
+    r.ok = true;
+    if (copyPath) r.pathCopied = copyPlainText(r.path);
     return r;
   }));
 }
@@ -2066,11 +2100,12 @@ void Studio::configureFraming(const QVariantMap &f) {
 }
 void Studio::applyFinish(const QString &name) {
   if (m_busy || !QStringList{"Sketchbook","Ink","Gallery","Original"}.contains(name)) return;
-  setStyle(8);
-  setAspect(0);
+  if (!(m_quickMode && !recoveryAction().isEmpty()))
+    m_options.style = 8;
+  m_options.aspect = 0;
   if (name=="Original") { configureFraming({{"custom",false},{"finishName",name}}); return; }
   const bool sketch=name=="Sketchbook", ink=name=="Ink";
-  setPadding(sketch ? .08 : ink ? .07 : .12);
+  m_options.padding = std::clamp(sketch ? .08 : ink ? .07 : .12, 0.02, 0.22);
   configureFraming({{"custom",true},{"backgroundMode","solid"},
     {"background",sketch ? "#ede5d6" : ink ? "#22272d" : "#f3efe7"},
     {"corners",ink ? .025 : .004},{"shadow",ink ? .65 : .2},{"inset",0.},
@@ -2109,7 +2144,11 @@ void Studio::saveLook(const QString &name) {
 }
 void Studio::applyLook(const QString &name) {
   const auto look=QSettings().value("looks").toMap().value(name).toMap();if(look.isEmpty() || m_busy)return;
-  setStyle(look.value("style",8).toInt());setPadding(look.value("padding",0.05).toDouble());setAspect(look.value("aspect",0).toInt());configureFraming(look);
+  if (!(m_quickMode && !recoveryAction().isEmpty()))
+    m_options.style = std::clamp(look.value("style", 8).toInt(), 0, 8);
+  m_options.padding = std::clamp(look.value("padding", 0.05).toDouble(), 0.02, 0.22);
+  m_options.aspect = std::clamp(look.value("aspect", 0).toInt(), 0, 4);
+  configureFraming(look);
 }
 void Studio::addImage(const QUrl &file,bool vertical) {
   if(m_busy)return;

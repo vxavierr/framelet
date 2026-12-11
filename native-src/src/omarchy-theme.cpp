@@ -1,4 +1,5 @@
 #include "omarchy-theme.hpp"
+#include "hypr-ipc.hpp"
 
 #include <QDir>
 #include <QFileInfo>
@@ -276,12 +277,8 @@ void OmarchyTheme::rearm() {
 
 void OmarchyTheme::readRounding() {
   // Omarchy corners follow Hyprland's decoration:rounding (0 by default).
-  if (QStandardPaths::findExecutable(QStringLiteral("hyprctl")).isEmpty())
-    return;
-  auto *process = new QProcess(this);
-  connect(process, &QProcess::finished, this, [this, process] {
-    process->deleteLater();
-    const auto json = QJsonDocument::fromJson(process->readAllStandardOutput()).object();
+  auto applyOutput = [this](const QByteArray &raw) {
+    const auto json = QJsonDocument::fromJson(raw).object();
     if (!json.contains(QStringLiteral("int")))
       return;
     const int value = std::clamp(json.value(QStringLiteral("int")).toInt(), 0, 24);
@@ -289,6 +286,21 @@ void OmarchyTheme::readRounding() {
       radius_ = value;
       emit changed();
     }
+  };
+  QByteArray direct;
+  if (HyprIpc::tryDirect({QStringLiteral("getoption"),
+                          QStringLiteral("decoration:rounding"),
+                          QStringLiteral("-j")},
+                         direct, 400)) {
+    applyOutput(direct);
+    return;
+  }
+  if (QStandardPaths::findExecutable(QStringLiteral("hyprctl")).isEmpty())
+    return;
+  auto *process = new QProcess(this);
+  connect(process, &QProcess::finished, this, [this, process, applyOutput] {
+    process->deleteLater();
+    applyOutput(process->readAllStandardOutput());
   });
   connect(process, &QProcess::errorOccurred, process, &QObject::deleteLater);
   process->start(QStringLiteral("hyprctl"), {QStringLiteral("getoption"), QStringLiteral("decoration:rounding"),

@@ -1,8 +1,14 @@
 #!/usr/bin/env bash
 set -uo pipefail
-plugin_dir="$(cd -- "$(dirname -- "$0")/.." && pwd)"
+script_path="${BASH_SOURCE[0]}"
+if [[ "$script_path" == /* && ! -L "$script_path" ]]; then
+  plugin_dir="${script_path%/*}"
+  plugin_dir="${plugin_dir%/*}"
+else
+  plugin_dir="$(cd -- "$(dirname -- "$script_path")/.." && pwd)"
+fi
 export TMPDIR="${XDG_RUNTIME_DIR:-$HOME/.cache}/framelet/tmp"
-mkdir -p -- "$TMPDIR"
+[[ -d "$TMPDIR" ]] || mkdir -p -- "$TMPDIR"
 export LD_LIBRARY_PATH="$plugin_dir/native/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 status=0
 # The engine leaves the framelet submap itself, also when it fails. Reset it
@@ -15,20 +21,47 @@ cleanup() {
   fi
 }
 trap cleanup EXIT
-portuguese=false
-if grep -qs '^language=pt' "${XDG_CONFIG_HOME:-$HOME/.config}/Framelet/Framelet.conf" ||
-   { ! grep -qs '^language=' "${XDG_CONFIG_HOME:-$HOME/.config}/Framelet/Framelet.conf" && [[ "${LANG:-}" == pt* ]]; }; then
-  portuguese=true
-fi
-say() { notify-send --app-name=Framelet "Framelet" "$($portuguese && printf '%s' "$2" || printf '%s' "$1")" 2>/dev/null || true; }
+say() {
+  local conf="${XDG_CONFIG_HOME:-$HOME/.config}/Framelet/Framelet.conf"
+  local portuguese=false
+  if [[ -r "$conf" ]]; then
+    local line has_lang=false
+    while IFS= read -r line; do
+      if [[ "$line" == language=pt* ]]; then
+        portuguese=true
+        has_lang=true
+        break
+      elif [[ "$line" == language=* ]]; then
+        has_lang=true
+        break
+      fi
+    done < "$conf"
+    if ! $has_lang && [[ "${LANG:-}" == pt* ]]; then
+      portuguese=true
+    fi
+  elif [[ "${LANG:-}" == pt* ]]; then
+    portuguese=true
+  fi
+  notify-send --app-name=Framelet "Framelet" "$($portuguese && printf '%s' "$2" || printf '%s' "$1")" 2>/dev/null || true
+}
 # Build on first use, and again after an update changes the plugin version.
-expected="$(sed -n 's/.*"version": *"\([^"]*\)".*/\1/p' "$plugin_dir/manifest.json" | head -n 1)"
+# Pure Bash builtins avoid spawning sed/head/cat/grep on every warm launch.
+expected=""
+if [[ -r "$plugin_dir/manifest.json" ]]; then
+  while IFS= read -r _line; do
+    if [[ "$_line" =~ \"version\"[[:space:]]*:[[:space:]]*\"([^\"]+)\" ]]; then
+      expected="${BASH_REMATCH[1]}"
+      break
+    fi
+  done < "$plugin_dir/manifest.json"
+fi
 # After a failed update the previous engine stays in use; build.sh retries.
 needs_build() {
-  local built failed
-  built="$(cat "$plugin_dir/native/version" 2>/dev/null || true)"
-  failed="$(cat "$plugin_dir/native/failed-version" 2>/dev/null || true)"
-  [[ ! -x "$plugin_dir/native/capture-engine" || ( "$built" != "$expected" && "$failed" != "$expected" ) ]]
+  [[ -x "$plugin_dir/native/capture-engine" ]] || return 0
+  local built="" failed=""
+  [[ -r "$plugin_dir/native/version" ]] && IFS= read -r built < "$plugin_dir/native/version" || true
+  [[ -r "$plugin_dir/native/failed-version" ]] && IFS= read -r failed < "$plugin_dir/native/failed-version" || true
+  [[ "$built" != "$expected" && "$failed" != "$expected" ]]
 }
 if needs_build; then
   # One build at a time. A capture that waited for another launcher's build

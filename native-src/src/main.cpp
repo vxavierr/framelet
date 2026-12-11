@@ -1,6 +1,7 @@
 #include "capture-dismissal.hpp"
 #include "capture-request.hpp"
 #include "file-picker.hpp"
+#include "hypr-ipc.hpp"
 #include "navigation.hpp"
 #include "omarchy-theme.hpp"
 #include "recording.hpp"
@@ -216,7 +217,9 @@ int main(int argc, char **argv) {
     return 1;
   auto *store = new ImageStore;
   // The studio opens on its own start screen. The sample image is optional.
-  Studio studio(store, false);
+  // Defer draft/originals scanning on quick capture launches so the selector
+  // appears immediately.
+  Studio studio(store, false, captureStartup);
   QObject::connect(&app, &QCoreApplication::aboutToQuit, &studio,
                    &Studio::saveDraftNow);
   // The engine owns both stores once they are added.
@@ -362,14 +365,7 @@ int main(int argc, char **argv) {
     const QString title = surface->title();
     (void)QtConcurrent::run([pid, title, floating] {
       auto hyprctl = [](const QStringList &args) {
-        QProcess p;
-        p.start("hyprctl", args);
-        if (!p.waitForFinished(800)) {
-          p.kill();
-          p.waitForFinished(100);
-          return QByteArray();
-        }
-        return p.exitCode() == 0 ? p.readAllStandardOutput() : QByteArray();
+        return HyprIpc::query(args, 800);
       };
       auto dispatch = [&](const QString &lua, const QStringList &legacy) {
         const QByteArray out = hyprctl({"dispatch", lua});
@@ -512,7 +508,7 @@ int main(int argc, char **argv) {
   };
   auto hideCaptureSurfaces = [&] {
     if (chooser && chooser->isVisible())
-      QProcess::execute("hyprctl", {"dispatch", "hl.dsp.submap(\"reset\")"});
+      (void)HyprIpc::query({"dispatch", "hl.dsp.submap(\"reset\")"}, 500);
     if (window)
       window->hide();
     if (chooser)
@@ -575,7 +571,7 @@ int main(int argc, char **argv) {
     studio.setEditing(true);
     chooser->show();
     chooser->requestActivate();
-    QProcess::execute("hyprctl", {"dispatch", "hl.dsp.submap(\"framelet\")"});
+    (void)HyprIpc::query({"dispatch", "hl.dsp.submap(\"framelet\")"}, 500);
   };
   auto showRecordSetup = [&] {
     hideRecorderSurfaces();
